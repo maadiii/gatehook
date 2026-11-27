@@ -11,16 +11,33 @@ import (
 )
 
 func Run(opt *Opt, services ...*Service) {
-	tbl := buildTable(services...)
+	tbl := buildTable(opt, services...)
 	cli := getHttpClient(opt.MaxConnWaitTime)
 
 	makeServer(tbl, cli, opt).Spin()
+}
+
+type hooks struct {
+	preRequests   []app.HandlerFunc
+	postResponses []app.HandlerFunc
+}
+
+func (h *hooks) with(stage stage, hook app.HandlerFunc) {
+	switch stage {
+	case PreRequestStage:
+		h.preRequests = append(h.preRequests, hook)
+	case PostResponseStage:
+		h.postResponses = append(h.postResponses, hook)
+	default:
+		panic("stage not supported")
+	}
 }
 
 type Service struct {
 	name   string
 	target string
 	routes []*Route
+	hooks  hooks
 }
 
 func NewService(name, target string, routes ...*Route) *Service {
@@ -33,31 +50,28 @@ func NewService(name, target string, routes ...*Route) *Service {
 	return s
 }
 
+// WithHook registers a hook that runs for every route of the service.
+func (s *Service) WithHook(stage stage, hook app.HandlerFunc) *Service {
+	s.hooks.with(stage, hook)
+
+	return s
+}
+
 type Route struct {
-	method        string
-	path          string
-	preRequests   []app.HandlerFunc
-	postResponses []app.HandlerFunc
+	method string
+	path   string
+	hooks  hooks
 }
 
 func NewRoute(method, path string) *Route {
 	return &Route{
-		method:        method,
-		path:          path,
-		preRequests:   make([]app.HandlerFunc, 0),
-		postResponses: make([]app.HandlerFunc, 0),
+		method: method,
+		path:   path,
 	}
 }
 
 func (r *Route) WithHook(stage stage, hook app.HandlerFunc) *Route {
-	switch stage {
-	case PreRequestStage:
-		r.preRequests = append(r.preRequests, hook)
-	case PostResponseStage:
-		r.postResponses = append(r.postResponses, hook)
-	default:
-		panic("stage not supported")
-	}
+	r.hooks.with(stage, hook)
 
 	return r
 }
@@ -72,18 +86,35 @@ type Opt struct {
 	MaxRequestBodyBytes int
 	MaxHeaderBytes      int
 	MaxKeepBodyBytes    int
+
+	hooks hooks
 }
 
-func buildTable(services ...*Service) *table {
+// WithHook registers a GLOBAL hook that runs for every route of every service.
+func (o *Opt) WithHook(stage stage, hook app.HandlerFunc) *Opt {
+	o.hooks.with(stage, hook)
+
+	return o
+}
+
+func buildTable(opt *Opt, services ...*Service) *table {
 	table := &table{exact: make(map[string]*resolvedRoute)}
 
 	for _, service := range services {
 		for _, route := range service.routes {
 			resolved := &resolvedRoute{
-				serviceName:       service.name,
-				target:            service.target,
-				preRequestHooks:   route.preRequests,
-				postResponseHooks: route.postResponses,
+				serviceName: service.name,
+				target:      service.target,
+				preRequestHooks: mergeHooks(
+					opt.hooks.preRequests,
+					service.hooks.preRequests,
+					route.hooks.preRequests,
+				),
+				postResponseHooks: mergeHooks(
+					opt.hooks.postResponses,
+					service.hooks.postResponses,
+					route.hooks.postResponses,
+				),
 			}
 
 			if prefix, isWildcard := wildcardPrefix(route.path); isWildcard {
@@ -115,6 +146,24 @@ func getHttpClient(maxConnWaitTime time.Duration) *client.Client {
 	}
 
 	return client
+}
+
+func mergeHooks(parts ...[]app.HandlerFunc) []app.HandlerFunc {
+	total := 0
+	for _, part := range parts {
+		total += len(part)
+	}
+
+	if total == 0 {
+		return nil
+	}
+
+	merged := make([]app.HandlerFunc, 0, total)
+	for _, part := range parts {
+		merged = append(merged, part...)
+	}
+
+	return merged
 }
 
 func wildcardPrefix(path string) (string, bool) {
